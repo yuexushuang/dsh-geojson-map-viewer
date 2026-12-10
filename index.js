@@ -33,6 +33,7 @@ const RECENT_PATH = '/api/geojson-viewer/recent';
 const READ_PATH = '/api/geojson-viewer/read';
 const OPEN_PATH = '/api/geojson-viewer/open';
 const PRESENTED_PATH = '/api/geojson-viewer/presented';
+const PRESENTED_INFO_PATH = '/api/geojson-viewer/presented-info';
 const SCAN_PATH = '/api/geojson-viewer/scan-workspace';
 const WORKSPACE_PATH = '/api/geojson-viewer/workspace';
 
@@ -334,13 +335,13 @@ function addFileCard(sessionId, rawPath, title, source, description) {
 }
 
 /**
- * Resolve the card that belongs to one presented file, creating the deferred
- * file card when the session log has not produced it yet. The delivery card's
- * action URL carries the durable coordinates `(seq, index)`; this maps them
- * back to the file the client wants to draw.
- * @returns the card record, or null when the coordinates name no GeoJSON file.
+ * Map a delivery card's durable coordinates `(seq, index)` back to the
+ * presented file it shows. The action URL the card hands to slot entries
+ * carries only these coordinates, never the path, so both the card lookup and
+ * the suffix check resolve the path through the session's event log here.
+ * @returns `{ rawPath, filePath }`, or null when the coordinates name no file.
  */
-function cardForPresentedFile(ctx, sessionId, seq, index) {
+function presentedFileOf(ctx, sessionId, seq, index) {
   const session = sessionOf(ctx, sessionId);
   let rawPath;
   try {
@@ -353,7 +354,23 @@ function cardForPresentedFile(ctx, sessionId, seq, index) {
   } catch { /* event window unavailable — treat as not found */ }
   if (!rawPath) return null;
   const filePath = filePathFor(sessionId, rawPath);
-  if (!filePath) return null;
+  return filePath ? { rawPath, filePath } : null;
+}
+
+/** True only for a `.geojson` file suffix (case-insensitive). */
+function isGeoJsonFileName(filePath) {
+  return /\.geojson$/i.test(String(filePath));
+}
+
+/**
+ * Resolve the card that belongs to one presented file, creating the deferred
+ * file card when the session log has not produced it yet.
+ * @returns the card record, or null when the coordinates name no GeoJSON file.
+ */
+function cardForPresentedFile(ctx, sessionId, seq, index) {
+  const presented = presentedFileOf(ctx, sessionId, seq, index);
+  if (!presented) return null;
+  const { rawPath, filePath } = presented;
   const mine = () => registry.get(sessionId)?.cards.find(
     (card) => card.filePath && normalizeForCompare(card.filePath) === normalizeForCompare(filePath),
   );
@@ -1072,6 +1089,47 @@ export function apply(ctx) {
         sendJson(res, 200, { card });
       },
     }, `geojson-viewer: POST ${PRESENTED_PATH}`);
+
+    // Read-only suffix probe for one delivery card. The card's action slot
+    // receives only `(seq, index)`, so the client asks this route whether the
+    // presented file is a `.geojson` file before rendering the map action.
+    register({
+      kind: 'exact',
+      path: PRESENTED_INFO_PATH,
+      handler: async (req, res) => {
+        if (rejected(req, res)) return;
+        if (req.method !== 'GET') {
+          res.statusCode = 405;
+          res.setHeader('allow', 'GET');
+          res.end();
+          return;
+        }
+        const params = urlOf(req).searchParams;
+        const sessionId = params.get('sessionId');
+        const seq = Number(params.get('seq'));
+        const index = Number(params.get('index'));
+        if (!sessionId || !Number.isSafeInteger(seq) || seq < 0 || !Number.isSafeInteger(index) || index < 0) {
+          sendJson(res, 400, { code: 'bad-request', message: 'missing or invalid sessionId/seq/index' });
+          return;
+        }
+        // Populate the session cwd before resolving a relative presented path.
+        rememberHeaderCwd(sessionOf(ctx, sessionId));
+        const presented = presentedFileOf(ctx, sessionId, seq, index);
+        if (!presented) {
+          sendJson(res, 404, { found: false, isGeoJson: false });
+          return;
+        }
+        const extension = extname(presented.filePath).toLowerCase();
+        sendJson(res, 200, {
+          found: true,
+          path: presented.filePath,
+          fileName: baseName(presented.filePath),
+          extension,
+          // Only a `.geojson` suffix earns the "地图查看" action.
+          isGeoJson: isGeoJsonFileName(presented.filePath),
+        });
+      },
+    }, `geojson-viewer: GET ${PRESENTED_INFO_PATH}`);
 
     register({
       kind: 'exact',

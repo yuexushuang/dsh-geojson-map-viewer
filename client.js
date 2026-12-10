@@ -1152,10 +1152,44 @@ window.__ModuleLoader__.load({
     /**
      * One delivery card action: ask the Host for the card that belongs to the
      * presented file this card shows, then open it in the map pane.
+     *
+     * The action slot only hands over `(seq, index)` coordinates, so the file
+     * suffix is read from the Host's probe route; the button stays hidden
+     * unless that file really ends in `.geojson`.
      */
     function FileMapAction({ actionUrl, sessionId }) {
       const t = useT();
       const [phase, setPhase, settle] = useTransientPhase();
+      // `null` while the probe is in flight; `true` only for a `.geojson` file.
+      const [isGeoJson, setIsGeoJson] = useState(null);
+
+      useEffect(() => {
+        const target = presentedTarget(actionUrl);
+        if (!target) {
+          setIsGeoJson(false);
+          return undefined;
+        }
+        let alive = true;
+        const query = new URLSearchParams({
+          sessionId: sessionId ?? target.sessionId ?? '',
+          seq: String(target.seq),
+          index: String(target.index),
+        });
+        fetch(`/api/geojson-viewer/presented-info?${query.toString()}`)
+          .then((response) => (response.ok ? response.json() : null))
+          .then((body) => {
+            if (alive) setIsGeoJson(body?.isGeoJson === true);
+          })
+          .catch(() => {
+            if (alive) setIsGeoJson(false);
+          });
+        return () => { alive = false; };
+      }, [actionUrl, sessionId]);
+
+      // Keep non-GeoJSON cards free of the action; nothing is rendered until
+      // the probe confirms the suffix, so there is no stray button flash.
+      if (isGeoJson !== true) return null;
+
       const open = () => {
         if (phase === 'busy') return;
         const target = presentedTarget(actionUrl);
